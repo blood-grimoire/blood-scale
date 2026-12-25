@@ -1,0 +1,296 @@
+namespace blood_scale
+
+// Blood Scale — an XRP and drops converter written in Blood, of the
+// blood-grimoire house. A Ledger-writing spell: it converts between
+// drops and XRP with integer arithmetic only, exact at the
+// boundaries, and refuses what it cannot represent exactly.
+//
+// Stdio-only by construction: main declares no Fs, Env or Net service,
+// so the compiler proves this tool cannot read files, read the
+// environment, or phone home. It converts text; it holds no keys and
+// moves no money.
+//
+// The conversion law:
+//   - One XRP is 1,000,000 drops. The fraction always renders as
+//     exactly six digits.
+//   - Integer arithmetic only. No float ever touches the amount, in
+//     either direction. The spell parses decimal text digit by digit
+//     and refuses exponent forms outright.
+//   - An XRP amount with more than six fractional digits is refused
+//     as too_precise. The spell never rounds and never truncates a
+//     caller's amount into a different amount.
+//   - A negative amount is refused as negative. The ledger's native
+//     amounts in this spell's scope are counts, and a count below
+//     zero is a caller error, not a conversion.
+//   - A value beyond the u64 range is refused as overflow. The spell
+//     checks before it multiplies, so no arithmetic wraps.
+//
+// Protocol (stdin: one conversion per line; empty lines are skipped;
+// a trailing carriage return per line is tolerated). A line is
+// exactly two tokens under one space: a unit and an amount.
+//   "drops <integer>"  -> "OK drops=<n> xrp=<whole>.<ffffff>"
+//   "xrp <decimal>"    -> "OK xrp=<whole>.<ffffff> drops=<n>"
+//   -> "INVALID reason=<reason> input=<the line as given>"
+//   -> final line "SCALE ok=<n> invalid=<m>"; exit 0 when m == 0, else 1
+//
+// Failure reasons, in the order they are checked:
+//   bad_form      the line is not exactly two non-empty tokens under
+//                 one space
+//   bad_unit      the unit token is neither "drops" nor "xrp"
+//   negative      the amount opens with '-'
+//   bad_amount    the amount breaks its grammar: a non-digit byte, a
+//                 drops amount with a point, an XRP amount with no
+//                 whole digits, a bare point, or a second point
+//   too_precise   an XRP amount with more than six fractional digits
+//   overflow      the value, or the converted value, exceeds u64
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+/// True when s is non-empty and every byte is a digit.
+priv fn all_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_digit(s.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+/// Parses a digit string as u64. The caller has proven the grammar.
+/// Returns None when the value exceeds u64; the guard runs before
+/// each multiply, so no arithmetic wraps.
+priv fn parse_u64(s: str) -> Option<u64> {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = (s.byte(i) - 48).to_u64()
+        if v > (std.u64.MAX - d) / 10 { return Option<u64>.None }
+        v = v * 10 + d
+        i = i + 1
+    }
+    Option<u64>.Some(v)
+}
+
+/// Renders a fraction count (0 to 999999) as exactly six digits.
+priv fn pad6(v: u64) -> str {
+    let s = "$v"
+    let out: Vec<u8> = []
+    let i = s.len()
+    while i < 6 {
+        out.push(48u8)
+        i = i + 1
+    }
+    let j: u64 = 0
+    while j < s.len() {
+        out.push(s.byte(j))
+        j = j + 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The drops direction: an integer count of drops renders as XRP.
+priv fn drops_verdict(line: str, amount: str) -> str {
+    if !all_digits(amount) {
+        return "INVALID reason=bad_amount input=$line"
+    }
+    match parse_u64(amount) {
+        Option.Some(v) => {
+            let whole = v / 1000000
+            let frac = v % 1000000
+            "OK drops=$v xrp=$whole.${pad6(frac)}"
+        }
+        Option.None => "INVALID reason=overflow input=$line"
+    }
+}
+
+/// The XRP direction: a decimal amount renders as a count of drops.
+priv fn xrp_verdict(line: str, amount: str) -> str {
+    // Grammar: digits, then at most one point with digits after it.
+    let dots: u64 = 0
+    let dot_at: u64 = 0
+    let i: u64 = 0
+    while i < amount.len() {
+        if amount.byte(i) == 46 {
+            dots = dots + 1
+            dot_at = i
+        }
+        i = i + 1
+    }
+    if dots > 1 {
+        return "INVALID reason=bad_amount input=$line"
+    }
+    let whole_s = if dots == 1 { amount[0..dot_at] } else { amount }
+    let frac_s = if dots == 1 { amount[dot_at + 1..amount.len()] } else { "" }
+    if !all_digits(whole_s) {
+        return "INVALID reason=bad_amount input=$line"
+    }
+    if dots == 1 && !all_digits(frac_s) {
+        return "INVALID reason=bad_amount input=$line"
+    }
+    // Precision: more than six fractional digits refuses, never rounds.
+    if frac_s.len() > 6 {
+        return "INVALID reason=too_precise input=$line"
+    }
+    let whole: u64 = match parse_u64(whole_s) {
+        Option.Some(v) => v,
+        Option.None => return "INVALID reason=overflow input=$line",
+    }
+    // The fraction scales to millionths by its digit count.
+    let micro: u64 = 0
+    if frac_s.len() > 0 {
+        let f: u64 = match parse_u64(frac_s) {
+            Option.Some(v) => v,
+            Option.None => return "INVALID reason=overflow input=$line",
+        }
+        micro = f
+        let scale = 6 - frac_s.len()
+        let k: u64 = 0
+        while k < scale {
+            micro = micro * 10
+            k = k + 1
+        }
+    }
+    // Combine with the guard before the multiply.
+    if whole > (std.u64.MAX - micro) / 1000000 {
+        return "INVALID reason=overflow input=$line"
+    }
+    let drops = whole * 1000000 + micro
+    "OK xrp=$whole.${pad6(micro)} drops=$drops"
+}
+
+pub fn verdict(line: str) -> str {
+    // bad_form: exactly one space, two non-empty tokens.
+    let spaces: u64 = 0
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 32 {
+            spaces = spaces + 1
+            at = i
+        }
+        i = i + 1
+    }
+    if spaces != 1 {
+        return "INVALID reason=bad_form input=$line"
+    }
+    let unit = line[0..at]
+    let amount = line[at + 1..line.len()]
+    if unit.len() == 0 || amount.len() == 0 {
+        return "INVALID reason=bad_form input=$line"
+    }
+    // bad_unit.
+    if unit != "drops" && unit != "xrp" {
+        return "INVALID reason=bad_unit input=$line"
+    }
+    // negative: a leading minus refuses before any grammar work.
+    if amount.byte(0) == 45 {
+        return "INVALID reason=negative input=$line"
+    }
+    if unit == "drops" {
+        drops_verdict(line, amount)
+    } else {
+        xrp_verdict(line, amount)
+    }
+}
+
+pub fn run(input: str) -> (str, u64, u64) {
+    let report = ""
+    let ok: u64 = 0
+    let invalid: u64 = 0
+    let lines = input.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let trimmed = if line.len() > 0 && line.byte(line.len() - 1) == 13 {
+            line[0..line.len() - 1]
+        } else {
+            line
+        }
+        if trimmed.len() > 0 {
+            let v = verdict(trimmed)
+            if v.starts_with("OK") { ok = ok + 1 } else { invalid = invalid + 1 }
+            report.push(v)
+            report.push("\n")
+        }
+        i = i + 1
+    }
+    report.push("SCALE ok=$ok invalid=$invalid\n")
+    (report, ok, invalid)
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str() ?? ""
+        let (report, _ok, invalid) = run(input)
+        std.sys.Stdio.write_out(report)?
+        if invalid == 0 { 0 } else { 1 }
+    }
+}
+
+test "drops render as XRP at the boundaries" {
+    assert verdict("drops 0") == "OK drops=0 xrp=0.000000"
+    assert verdict("drops 1") == "OK drops=1 xrp=0.000001"
+    assert verdict("drops 999999") == "OK drops=999999 xrp=0.999999"
+    assert verdict("drops 1000000") == "OK drops=1000000 xrp=1.000000"
+    assert verdict("drops 1000001") == "OK drops=1000001 xrp=1.000001"
+    assert verdict("drops 007") == "OK drops=7 xrp=0.000007"
+}
+
+test "XRP renders as drops at the boundaries" {
+    assert verdict("xrp 0") == "OK xrp=0.000000 drops=0"
+    assert verdict("xrp 1") == "OK xrp=1.000000 drops=1000000"
+    assert verdict("xrp 1.5") == "OK xrp=1.500000 drops=1500000"
+    assert verdict("xrp 0.000001") == "OK xrp=0.000001 drops=1"
+    assert verdict("xrp 1.000000") == "OK xrp=1.000000 drops=1000000"
+    assert verdict("xrp 0007.2500") == "OK xrp=7.250000 drops=7250000"
+    assert verdict("xrp 0.100000") == "OK xrp=0.100000 drops=100000"
+}
+
+test "the supply-scale figures convert exactly in both directions" {
+    assert verdict("drops 99999999999999999") == "OK drops=99999999999999999 xrp=99999999999.999999"
+    assert verdict("xrp 99999999999.999999") == "OK xrp=99999999999.999999 drops=99999999999999999"
+    assert verdict("drops 100000000000000000") == "OK drops=100000000000000000 xrp=100000000000.000000"
+    assert verdict("xrp 100000000000") == "OK xrp=100000000000.000000 drops=100000000000000000"
+}
+
+test "u64 edges convert or refuse exactly" {
+    assert verdict("drops 18446744073709551615") == "OK drops=18446744073709551615 xrp=18446744073709.551615"
+    assert verdict("xrp 18446744073709.551615") == "OK xrp=18446744073709.551615 drops=18446744073709551615"
+    assert verdict("drops 18446744073709551616") == "INVALID reason=overflow input=drops 18446744073709551616"
+    assert verdict("xrp 18446744073709.551616") == "INVALID reason=overflow input=xrp 18446744073709.551616"
+    assert verdict("xrp 18446744073709551615") == "INVALID reason=overflow input=xrp 18446744073709551615"
+}
+
+test "precision beyond six digits is refused, never rounded" {
+    assert verdict("xrp 0.0000001") == "INVALID reason=too_precise input=xrp 0.0000001"
+    assert verdict("xrp 1.0000000") == "INVALID reason=too_precise input=xrp 1.0000000"
+}
+
+test "negatives and malformed amounts name themselves" {
+    assert verdict("drops -1") == "INVALID reason=negative input=drops -1"
+    assert verdict("xrp -0.5") == "INVALID reason=negative input=xrp -0.5"
+    assert verdict("drops 1.5") == "INVALID reason=bad_amount input=drops 1.5"
+    assert verdict("drops 1e6") == "INVALID reason=bad_amount input=drops 1e6"
+    assert verdict("drops +5") == "INVALID reason=bad_amount input=drops +5"
+    assert verdict("xrp .5") == "INVALID reason=bad_amount input=xrp .5"
+    assert verdict("xrp 5.") == "INVALID reason=bad_amount input=xrp 5."
+    assert verdict("xrp 5.5.5") == "INVALID reason=bad_amount input=xrp 5.5.5"
+    assert verdict("xrp 1,5") == "INVALID reason=bad_amount input=xrp 1,5"
+}
+
+test "form and unit failures name themselves" {
+    assert verdict("drops") == "INVALID reason=bad_form input=drops"
+    assert verdict("drops  5") == "INVALID reason=bad_form input=drops  5"
+    assert verdict("drops 5 extra") == "INVALID reason=bad_form input=drops 5 extra"
+    assert verdict("DROPS 5") == "INVALID reason=bad_unit input=DROPS 5"
+    assert verdict("5 drops") == "INVALID reason=bad_unit input=5 drops"
+}
+
+test "run skips empty lines and summarizes" {
+    let (report, ok, invalid) = run("drops 1\n\nxrp 0.0000001\n")
+    assert ok == 1 && invalid == 1
+    assert report.contains("SCALE ok=1 invalid=1")
+}

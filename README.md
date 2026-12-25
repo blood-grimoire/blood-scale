@@ -1,17 +1,41 @@
-# blood-scale
+<p align="center"><img src="assets/logo.png" alt="Blood Scale" width="280"></p>
 
-<p align="center"><img src="assets/logo.png" width="280"></p>
+# Blood Scale
 
-**Status: 📜 PROPOSED** — named in the third writing (the Ledger writing), from SOL's strategic review of 2026-12-25. Not yet cast.
+**Status:** ✅ CAST — built and verified 2026-12-25
+**Stance:** Jailed — **Capabilities:** `std.sys.Stdio` only. The compiler proves this spell cannot read files, read the environment, or touch a network.
+**Writing:** Ledger (the third writing). Scale speaks to no COM gate directly — exact amount handling is a correctness property, not a transport property. No COM gate is marked passed by this chapter; the battery stands 0/12.
 
-**Capabilities:** to be declared when cast.
+An XRP and drops converter with integer arithmetic only. A caller pipes one conversion per line — `drops <integer>` or `xrp <decimal>` — and Scale renders both forms, exactly: one XRP is 1,000,000 drops, the fraction always six digits, no float ever touching the amount in either direction. What it cannot represent exactly, it refuses with the reason named: more than six fractional digits is `too_precise` (refused, never rounded), a negative is `negative`, a value past the u64 maximum is `overflow` — checked before each multiply, so no arithmetic wraps. Zero, one drop, the supply-scale figures, and the u64 maximum itself all convert to the digit.
 
-Convert XRP and drops without floating-point errors. Integer math only.
+## Protocol
 
-First versions work on synthetic fixtures or public ledger data. Network access stays in an existing trusted adapter. The spell computes and validates. The spell never signs.
+```
+$ blood_scale < conversions.txt
+OK drops=1 xrp=0.000001
+OK xrp=1.500000 drops=1500000
+INVALID reason=too_precise input=xrp 0.0000001
+SCALE ok=2 invalid=1        # exit 0 only when invalid=0
+```
+
+Verdict grammar, the conversion law, and the failure reasons are specified in [SPELL.md](SPELL.md). Scope, stated plainly: the native unit only. Issued-currency amounts follow their own decimal rules and stand outside this spell; the IOU amount form lives in `blood-xrpl`'s `amounts.blood`.
+
+## Caller
+
+`scale.py` is an independent Python implementation of the same written spec, plus the corpus:
+
+- `python3 scale.py judge` — the Python converter alone (stdin)
+- `python3 scale.py check` — runs the corpus through both implementations and compares stdout and exit code, byte for byte
+
+The corpus has three layers: the boundary cases in `fixtures/conversions.txt` (0, 1 drop, 999999 drops, exactly 1 XRP, the supply-scale figures, the u64 maximum and one past it, every refusal shape), byte-level cases that live only in `scale.py` (a tab separator, a DEL byte, stray spaces, a carriage return), and a generated sweep — boundary values around every power of ten, the u64 landmarks, and 40 fixed-seed pseudo-random u64 values, each converted in both directions. Python integers are unbounded, so `scale.py` applies the spec's u64 caps explicitly; the Blood side enforces the same caps with guards before each multiply.
+
+## Receipts (2026-12-25)
+
+- `blood check` ok · `blood lint` 0 findings · `blood test` **8/8**
+- Binary: `blood_scale`, 166,080 bytes, native ELF
+- Cross-check: **AGREE** — stdout 11,013 bytes, exit 1, over the 259-line corpus: 258 judged lines, **229 conversions, 29 refusals** (bad_amount 10, bad_form 8, overflow 6, negative 2, too_precise 2, bad_unit 2)
+- Boundaries pinned in both implementations: `drops 18446744073709551615` converts to `18446744073709.551615`; one drop more refuses as `overflow`; `xrp 0.0000001` refuses as `too_precise` and is never rounded to a drop
 
 ## The law
 
-Blood is an early pre-alpha language. Nothing in this org touches keys, payments, or production systems. Every spell declares its reach in its own source, and the compiler enforces the declaration. A manifest describes intent. Only the compiler, the execution environment, and independent tests enforce it.
-
-*Agents bound by Blood.*
+Blood is early pre-alpha: no backward compatibility before 1.0, an ownership checker with known gaps, unaudited cryptography/TLS. Everything in this org is **laboratory work** — no keys, no payments, no production. Claims are only what the receipts show.

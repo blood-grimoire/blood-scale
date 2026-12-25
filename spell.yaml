@@ -1,0 +1,37 @@
+name: blood-scale
+version: 0.1.0
+status: cast
+purpose: Convert between XRP and drops with integer arithmetic only — exact at the boundaries, refusing precision it cannot represent, negatives, and values beyond u64.
+stance: jailed
+capabilities:
+  - std.sys.Stdio
+declared_vs_enforced:
+  declared: std.sys.Stdio only
+  enforced: the Blood compiler's capability jail — no Fs, Env, or Net service is declared or provided, so the binary cannot read files, read the environment, or open a socket
+prohibited:
+  - network
+  - filesystem
+  - environment
+  - signing
+  - transaction_submission
+  - floating_point (no float ever touches the amount, in either direction)
+  - rounding (an amount with more than six fractional digits is refused, never rounded)
+deterministic: true
+inputs:
+  stdin: text, one conversion per line — "drops <integer>" or "xrp <decimal>", exactly two tokens under one space
+outputs:
+  stdout: one verdict line per conversion (OK with both forms rendered, or INVALID with a named reason), then a SCALE summary line
+  exit_code: 0 when every conversion succeeds, 1 otherwise
+limits:
+  input_bytes: unbounded by the spell; the whole input is held in memory
+  execution_ms: unbounded by the spell
+  value_range: u64; a value or a converted value beyond u64 is refused as overflow, checked before each multiply so no arithmetic wraps
+verification:
+  unit_tests: { required: true, result: "pass, 8 of 8" }
+  negative_tests: { required: true, result: "pass, 29 refusals in the cross-check corpus across all six reasons — bad_form, bad_unit, negative, bad_amount, too_precise, overflow" }
+  property_tests: { required: true, result: "pass, a generated sweep of boundary values around every power of ten, the u64 landmarks, and 40 fixed-seed pseudo-random u64 values converts identically in both implementations, in both directions" }
+  independent_implementation: { required: true, result: "pass, scale.py agrees byte for byte on stdout (11,013 bytes) and exit code over the 259-line corpus (258 judged lines: 229 conversions, 29 refusals)" }
+  independent_review: { required: true, result: pending }
+communion:
+  speaks_to: []
+  gates_passed: none — the COM battery stands 0/12
